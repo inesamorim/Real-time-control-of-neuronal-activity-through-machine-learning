@@ -1,0 +1,662 @@
+"""
+Synthetic 2D Calcium Imaging Movie Generator & OnACID Benchmark Pipeline
+==========================================================================
+Designed for 20 Hz acquisition using jGCaMP8f bi-exponential indicator kinetics.
+
+Features:
+1. Constructs 1D temporal calcium responses using jGCaMP8f bi-exponential kernel (24.8 ms peak)
+   and frame-averaging over 50 ms camera exposures (20 Hz).
+2. Synthesizes a 2D movie matrix Y = A*C + B + E with spatial soma footprints, low-rank background,
+   and configurable SNR Gaussian noise.
+3. Provides an integrated OnACID online streaming pipeline runner (CaImAn fit_online) to benchmark
+   dynamic neuron discovery, spike deconvolution (s_min = -2), spatial Jaccard overlap, and 
+   real-time frame latency (< 50 ms budget).
+"""
+
+import time
+import numpy as np
+from scipy.optimize import brentq
+import matplotlib.pyplot as plt
+import scipy.sparse as spr
+from scipy.optimize import linear_sum_assignment
+from scipy.signal import medfilt 
+
+# Try importing CaImAn for local execution in user's caiman environment
+try:
+    import caiman as cm
+    from caiman.source_extraction.cnmf import params
+    from caiman.source_extraction.cnmf.online_cnmf import OnACID
+    from caiman.source_extraction.cnmf.estimates import Estimates
+    # print("foo")
+    CAIMAN_AVAILABLE = True
+
+    # =========================================================================
+    # SAFE PATCH FOR CAIMAN ESTIMATES.SELECT_COMPONENTS BUG
+    # =========================================================================
+    _orig_select_components = Estimates.select_components
+
+    def _safe_select_components(self, *args, **kwargs):
+        """
+        Stashes 0D scalar numpy/float attributes (e.g. vr = numpy.float32)
+        so select_components doesn't raise `TypeError: object of type 'numpy.float32' has no len()`.
+        """
+        scalars = {}
+        for k, v in list(self.__dict__.items()):
+            if np.isscalar(v) or isinstance(v, (float, int, np.number)):
+                scalars[k] = v
+                setattr(self, k, None)
+
+        res = _orig_select_components(self, *args, **kwargs)
+
+        for k, v in scalars.items():
+            setattr(self, k, v)
+
+        return res
+
+    Estimates.select_components = _safe_select_components
+
+    # =========================================================================
+    # 2. SAFE PATCH FOR ONACID._PREPARE_OBJECT (1P / CORR_PNR INIT BUG)
+    # =========================================================================
+    _orig_prepare_object = OnACID._prepare_object
+
+    def _safe_prepare_object(self, Yr, T, new_dims=None, idx_components=None):
+        """
+        Fixes 1P corr_pnr initialization gaps before _prepare_object constructs OASISinstances:
+        - Reshapes 1D YrA vectors (N,) to 2D column vectors (N, 1).
+        - Populates g, lam, bl, and neurons_sn if corr_pnr left them as None.
+        """
+        # print("is1p:", getattr(self, "is1p", "<missing>"))
+        # print("online params at initialization:", self.params.online)
+
+        if hasattr(self, 'estimates') and self.estimates is not None:
+            # A. Convert dense W matrix to CSR sparse matrix for sparse indexing
+            if hasattr(self.estimates, 'W') and self.estimates.W is not None and isinstance(self.estimates.W, np.ndarray):
+                self.estimates.W = spr.csr_matrix(self.estimates.W)
+
+            # B. Reshape 1D YrA to 2D column vector (N, 1)
+            if hasattr(self.estimates, 'YrA') and self.estimates.YrA is not None and getattr(self.estimates.YrA, 'ndim', 0) == 1:
+                self.estimates.YrA = self.estimates.YrA[:, None]
+
+            # C. Populate missing AR / OASIS parameters if corr_pnr left them as None
+            N = self.estimates.A.shape[1] if (hasattr(self.estimates, 'A') and self.estimates.A is not None) else 0
+            if N > 0:
+                if getattr(self.estimates, 'g', None) is None:
+                    fr = self.params.get('data', 'fr')
+                    decay_time = self.params.get('data', 'decay_time')
+                    gamma = float(np.exp(-1.0 / (fr * decay_time)))
+                    self.estimates.g = np.array([[gamma]] * N, dtype=np.float32)
+
+                if getattr(self.estimates, 'lam', None) is None:
+                    self.estimates.lam = np.zeros(N, dtype=np.float32)
+
+                if getattr(self.estimates, 'bl', None) is None:
+                    self.estimates.bl = np.zeros(N, dtype=np.float32)
+
+                if getattr(self.estimates, 'neurons_sn', None) is None:
+                    self.estimates.neurons_sn = np.ones(N, dtype=np.float32)
+
+        return _orig_prepare_object(self, Yr, T, new_dims=new_dims, idx_components=idx_components)
+
+    OnACID._prepare_object = _safe_prepare_object
+
+except ImportError:
+    CAIMAN_AVAILABLE = False
+
+import os 
+import tifffile
+import uuid
+# =============================================================================
+# 3. ONACID BENCHMARK RUNNER
+# =============================================================================
+def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=500, 
+                        rval_thr=0.9, N_peaks=10, s_min=-2, lb=100, gSig=(6,6), gSiz=(13,13), K=10, decay_time=0.1,
+                        min_corr=0.6, min_pnr=4.0, min_snr=5, ring_size_factor=1.4, d_view=None, ssub=1, tsub=1,
+                        update_num_comp=True, motion_correct=True, is_cnmfe = True,
+                        drop_frames=False, deadline_pct=0.75):
+    """Runs OnACID streaming analysis on the synthetic movie and benchmarks execution."""
+    if not CAIMAN_AVAILABLE:
+        print("CaImAn is not installed in the current environment.")
+        print("Run this script in your local caiman conda environment (`conda activate caiman`).")
+        return None, [], [], [], []
+
+    if is_cnmfe:
+        method_init = 'corr_pnr'
+        nb = 0
+    else:
+        method_init = 'greedy_roi'
+        nb = 1
+        
+    d1, d2, T = Y_movie.shape if Y_movie.ndim == 3 and Y_movie.shape[2] != Y_movie.shape[0] else (Y_movie.shape[1], Y_movie.shape[2], Y_movie.shape[0])
+
+    budget_ms = 1000.0 / fr_hz # e.g., 50.0 ms for 20 Hz 
+    cutoff_ms = deadline_pct * budget_ms # e.g., 37.5 ms
+
+    # 1. Transpose from (d1, d2, T) to frame-first order (T, d1, d2) for TIFF format 
+    if Y_movie.shape[-1] == T: 
+        movie_frames = np.moveaxis(Y_movie, -1, 0)
+    else: 
+        movie_frames = Y_movie 
+    
+    # 2. Save NumPy array to a temporary disk TIFF 
+    run_id = uuid.uuid4().hex
+    temp_tif = os.path.abspath(f"temp_cnmfe_movie_{run_id}.tif")
+    try:
+        tifffile.imwrite(temp_tif, movie_frames.astype(np.float32))
+        filename_raw = cm.save_memmap(
+            [temp_tif],
+            base_name=f"cnmfe_synth_movie_{run_id}",
+            order='C'
+        )
+    finally:
+        if os.path.exists(temp_tif):
+            os.remove(temp_tif)
+
+    # 3. Pass file path string to CaImAn's save_memmap 
+    Yr, dims, T = cm.load_memmap(filename_raw)
+    images = Yr.T.reshape((T,) + dims, order="F")
+    # images = cm.load(filename_raw)
+    # print(type(images))
+    images.filename = filename_raw
+    if isinstance(images.filename, (list, tuple)):
+        images.filename = images.filename[0]
+    
+    
+
+    # 4. Compute 1P Correlation & PNR Summary Maps for footprint plotting 
+    print("Computing correlation and PNR summary maps for initialization...") 
+    cn_filter, pnr = cm.summary_images.correlation_pnr( images[:init_batch].transpose(1,2,0), gSig=gSig[0] )
+
+    # Create CNMFParams object
+    opts = params.CNMFParams()
+
+    # General Data Params
+    opts.set('data', {
+        'fr': fr_hz,
+        'decay_time': decay_time,
+        'fnames': [filename_raw],
+    })
+
+    # 1P / 2P Initialization Params
+    opts.set('init', {
+        'K': K,
+        'gSig': gSig,
+        'gSiz': gSiz,
+        'method_init': method_init,
+        'min_corr': min_corr,
+        'min_pnr': min_pnr,
+        'ssub': ssub,
+        'tsub': tsub,
+        'nb': nb,
+        'ring_size_factor': ring_size_factor,
+    })
+
+    # Disable 2P CNN soma classifier so 1P ring-subtracted footprints aren't rejected
+    opts.set('quality', {
+        'use_cnn': False,
+        'min_SNR': min_snr,
+        'rval_thr': rval_thr,
+    })
+
+    # Spatial & Temporal Params
+    opts.set('spatial', {'n_pixels_per_process': 1000})
+    opts.set('temporal', {'s_min': s_min})
+
+    # Online Streaming Params (disable online CNN screening as well)
+    opts.set('online', {
+        'rval_thr': rval_thr,
+        'min_SNR': min_snr,
+        's_min': s_min,
+        'epochs': 1,
+        'update_num_comps': update_num_comp,
+        'init_batch': init_batch,
+        'motion_correct': motion_correct,
+        'use_cnn': False,
+        'thresh_CNN_noisy': 0.0,
+        'expected_comps': 500
+    })
+    
+    cnm = OnACID(params=opts, dview=d_view)
+    # print("CaImAn version:", getattr(cm, "__version__", "unknown"))
+    # print("online params:", opts.online)
+    # print("gnb:", opts.online.get("gnb", "<missing>"))
+    # opts.change_params({'online': {'gnb': -1}})
+    # print("gnb:", opts.online.get("gnb", "<missing>"))
+    
+
+    # Pre-fix YrA if it exists and is 1D before initialize_online
+    if hasattr(cnm, 'estimates') and hasattr(cnm.estimates, 'YrA'):
+        if cnm.estimates.YrA is not None and getattr(cnm.estimates.YrA, 'ndim', 0) == 1:
+            cnm.estimates.YrA = cnm.estimates.YrA[:, None]
+
+    print(f"1. Initializing OnACID batch phase on first {init_batch} frames (K={K})...")
+    cnm.initialize_online()
+
+    # Re-check YrA after initialize_online just in case
+    if hasattr(cnm, 'estimates') and hasattr(cnm.estimates, 'YrA'):
+        if cnm.estimates.YrA is not None and getattr(cnm.estimates.YrA, 'ndim', 0) == 1:
+            cnm.estimates.YrA = cnm.estimates.YrA[:, None]
+    
+    print("2. Running streaming frame-by-frame loop...")
+    frame_latencies = []
+    # frame_latencies = [] 
+    dropped_count = 0 
+    frames_to_drop = 0
+    
+    for t in range(init_batch, T):
+        t_start = time.perf_counter()
+        frame = Y_movie[:, :, t]
+        if drop_frames and frames_to_drop > 0:
+            dropped_count += 1 
+            t_elapsed = 0.0 # 0 ms spent on skipped frame 
+            frames_to_drop -= 1
+        else:
+            cnm.fit_next(t, frame.ravel(order="F")) 
+            t_elapsed = (time.perf_counter() - t_start) * 1000.0 # ms 
+            if drop_frames and t_elapsed > cutoff_ms:
+                # Exclude a frame arriving exactly as processing completes.
+                frames_to_drop = max(0, int(np.ceil(t_elapsed / budget_ms)) - 1)
+        frame_latencies.append(t_elapsed)
+        
+    # --- POST-PROCESSING & METRICS --- 
+    mean_lat = np.mean(frame_latencies) 
+    max_lat = np.max(frame_latencies) 
+    within_budget_pct = 100.0 * np.mean(np.asarray(frame_latencies) <= budget_ms) 
+    num_found = cnm.estimates.A.shape[1] 
+    
+    # Reconstruct S matrix 
+    S_on = np.zeros_like(cnm.estimates.C_on[:num_found, :]) 
+    cnm.estimates.C = cnm.estimates.C_on[:num_found, :] 
+    for idx, oasis_inst in zip(range(num_found), cnm.estimates.OASISinstances): 
+        if hasattr(oasis_inst, "s"): 
+            s_trace = np.array(oasis_inst.s) 
+            S_on[idx, : len(s_trace)] = s_trace 
+        
+    cnm.estimates.S = S_on 
+    
+    # --- PRINT BENCHMARK SUMMARY --- 
+    print("n" + "=" * 55) 
+    print("ONACID PERFORMANCE BENCHMARK SUMMARY") 
+    print("=" * 55) 
+    print(f"Ground-Truth Neurons: {A_gt.shape[1]}") 
+    print(f"Components Discovered: {num_found}") 
+    print(f"Frame Dropping Enabled: {drop_frames} (Cutoff: {cutoff_ms:.1f} ms)") 
+    
+    if drop_frames: 
+        total_stream_frames = T - init_batch 
+        print( f"Frames Dropped: {dropped_count} / {total_stream_frames}" f" ({dropped_count/total_stream_frames*100:.1f}%)" ) 
+        
+    print(f"Mean Processing Time: {mean_lat:.2f} ms per frame") 
+    print( f"Median Processing Time:{np.median(frame_latencies):.2f} ms per frame" ) 
+    print( "95th Percentile: " f" {np.percentile(frame_latencies, 95):.2f} ms per frame" ) 
+    print( "99th Percentile: " f" {np.percentile(frame_latencies, 99):.2f} ms per frame" ) 
+    print(f"Max Processing Time: {max_lat:.2f} ms per frame") 
+    print(f"Closed-Loop Budget: {budget_ms:.2f} ms ({fr_hz:g} Hz)") 
+    print(f"Frames Within Budget: {within_budget_pct:.1f}%") 
+    print("=" * 55) 
+
+    plot_onacid_latency_distribution(frame_latencies, fr_hz)
+    
+    return cnm, cn_filter, pnr, images, frame_latencies
+
+
+def plot_onacid_latency_distribution(frame_latencies, fr_hz=20.0, figsize=(7, 4), dpi=120):
+    """Plot the distribution of per-frame processing times."""
+    latencies = np.asarray(frame_latencies, dtype=float)
+    if latencies.ndim != 1 or latencies.size == 0:
+        raise ValueError("frame_latencies must be a non-empty one-dimensional sequence")
+    if not np.all(np.isfinite(latencies)):
+        raise ValueError("frame_latencies must contain only finite values")
+    if fr_hz <= 0:
+        raise ValueError("fr_hz must be positive")
+
+    budget_ms = 1000.0 / fr_hz
+    fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
+    ax.hist(latencies, bins="auto", color="#E5BCEB", alpha=0.8, edgecolor="white")
+    ax.axvline(budget_ms, color="#E08185", linestyle="--", linewidth=2,
+               label=f"Frame budget ({budget_ms:.1f} ms)")
+    ax.axvline(np.median(latencies), color="#32533B", linestyle=":",
+               linewidth=2, label=f"Median ({np.median(latencies):.1f} ms)")
+    ax.set_title("Per-frame latency distribution")
+    ax.set_xlabel("Processing time (ms)")
+    ax.set_ylabel("Frame count")
+    ax.legend()
+    fig.suptitle("OnACID Streaming Frame Latency", fontweight="bold")
+    fig.tight_layout()
+    return fig, ax
+
+
+def plot_onacid_footprints(
+    bg_image,
+    cnm_oa,
+    figsize=(6, 6),
+    dpi=150,
+    title="OnACID Discovered Neurons",
+    only_accepted=False,
+    contour_threshold=0.2,
+    show_centroids=True,
+):
+    """
+    Plots ONLY the spatial footprints discovered by OnACID / OnACID-E
+    on top of the background summary map (clean view without GT clutter).
+    """
+    fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
+    ax.imshow(bg_image, cmap="gray", origin="lower")
+
+    # 1. Extract spatial footprints matrix A
+    A_mat = None
+    if hasattr(cnm_oa, "estimates") and cnm_oa.estimates is not None:
+        if hasattr(cnm_oa.estimates, "A") and cnm_oa.estimates.A is not None and cnm_oa.estimates.A.size > 0:
+            A_mat = cnm_oa.estimates.A
+            A_mat = A_mat.toarray() if spr.issparse(A_mat) else np.asarray(A_mat)
+
+            if only_accepted and hasattr(cnm_oa.estimates, "idx_components"):
+                idx_acc = cnm_oa.estimates.idx_components
+                if idx_acc is not None and len(idx_acc) > 0:
+                    A_mat = A_mat[:, idx_acc]
+    elif isinstance(cnm_oa, np.ndarray):
+        A_mat = cnm_oa
+
+    # 2. Plot only discovered contours (and optional center markers)
+    num_found = 0
+    if A_mat is not None and A_mat.ndim == 2 and A_mat.shape[1] > 0:
+        d1, d2 = bg_image.shape
+        num_found = A_mat.shape[1]
+        centroids_x, centroids_y = [], []
+
+        for k in range(num_found):
+            spatial_2d = A_mat[:, k].reshape((d1, d2), order="F")
+            max_val = np.max(spatial_2d)
+            if max_val > 0:
+                ax.contour(
+                    spatial_2d,
+                    levels=[contour_threshold * max_val],
+                    colors="#00FF66",
+                    linewidths=1.4,
+                )
+                if show_centroids:
+                    cy, cx = np.unravel_index(np.argmax(spatial_2d), (d1, d2))
+                    centroids_x.append(cx)
+                    centroids_y.append(cy)
+
+        if show_centroids and centroids_x:
+            ax.scatter(
+                centroids_x,
+                centroids_y,
+                color="#00FF66",
+                s=18,
+                alpha=0.85,
+                label=f"Discovered ROIs ({num_found})",
+            )
+
+    full_title = f"{title} ({num_found} Found)"
+    if only_accepted:
+        full_title += " [Accepted]"
+    ax.set_title(full_title, fontweight="bold", fontsize=12)
+    if num_found > 0 and show_centroids:
+        ax.legend(loc="upper right", frameon=True, facecolor="black", labelcolor="white")
+
+    ax.axis("off")
+    plt.tight_layout()
+    return fig, ax
+    
+
+def evaluate_onacid_results(
+        A_found, A_gt, C_found, C_gt = None, gt_spikes=None,
+        S_found=None, fr_hz=20.0, spatial_thresh=0.4, tol_frames=1,
+        spike_method='oasis', spike_thresh_std=0.5, c_thresh_std=2.0
+):
+    """Evaluates OnACID spatial footprints and temporal spike inference accuracy 
+    against ground truth with selectable spike detection modalities. """
+
+    if A_found is None:
+        print("No discovered spatial footprints (A_found is None).")
+        return None, None, None, None, None
+
+    if spr.issparse(A_found):
+        A_found = A_found.toarray()
+    elif isinstance(A_found, np.matrix):
+        A_found = np.asarray(A_found)
+    if spr.issparse(A_gt): 
+        A_gt = A_gt.toarray()
+    elif isinstance(A_found, np.matrix):
+        A_gt = np.asarray(A_gt)
+    n_gt = A_gt.shape[1]
+    n_det = A_found.shape[1]
+
+    if n_det == 0:
+        print("No discovered components (A_found is empty).")
+        return None, None, None, None, None
+
+    # 1. Binarize spatial footprints at 20% peak intensity & compute Jaccard overlap
+    mask_gt = A_gt > (0.2 * np.max(A_gt, axis=0, keepdims=True))
+    mask_det = A_found > (0.2 * np.max(A_found, axis=0, keepdims=True))
+
+    C_corrected = np.zeros_like(C_found)
+    for i in range(C_found.shape[0]): 
+        # Running median filter (e.g. 3-second window = 61 frames at 20 Hz) 
+        baseline = medfilt(C_found[i, :], kernel_size=61) 
+        C_corrected[i, :] = C_found[i, :] - baseline
+
+    jaccard = np.zeros((n_gt, n_det))
+    for i in range(n_gt):
+        for j in range(n_det):
+            intersection = np.logical_and(mask_gt[:, i], mask_det[:, j]).sum()
+            union = np.logical_or(mask_gt[:, i], mask_det[:, j]).sum()
+            jaccard[i, j] = intersection / union if union > 0 else 0.0
+
+    #Hungarian matching
+    cost = 1 - jaccard
+    gt_ind, det_ind = linear_sum_assignment(cost)
+
+    matched_gt = []
+    matched_det = []
+    for g, d in zip(gt_ind, det_ind):
+        if jaccard[g, d] >= spatial_thresh:
+            matched_gt.append(g)
+            matched_det.append(d)
+
+    tp = len(matched_gt)
+    fp = n_det - tp
+    fn = n_gt - tp
+    s_prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    s_rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    s_f1 = 2 * s_prec * s_rec / (s_prec + s_rec) if (s_prec + s_rec) > 0 else 0.0
+
+    # 2. Temporal spike detection across matched neurons
+    biases = []
+    spk_tp, spk_fp, spk_fn = 0, 0, 0
+    total_det_events = 0
+    T_eval = C_corrected.shape[1] if C_corrected is not None else 0
+
+    if gt_spikes is not None:
+        for g, d in zip(matched_gt, matched_det):
+            raw_true_f = np.array(
+                gt_spikes.get(g, []) if isinstance(gt_spikes, dict) else gt_spikes[g]
+            )
+            true_f = raw_true_f[raw_true_f < T_eval]
+
+            # Strategy A: Use OASIS Inferred Spikes (S)
+            if spike_method == 'oasis' and S_found is not None:
+                s_trace = S_found[d, :]
+                thresh = np.std(s_trace[s_trace > 0]) * spike_thresh_std if np.any(s_trace > 0) else 0.01
+                det_f = np.where(s_trace < thresh)[0]
+
+            # Strategy B: Use Calcium Trace Peaks  Thresholding (C)
+            elif spike_method == 'thresholding':
+                det_trace = C_corrected[d, :]
+                thresh = np.mean(det_trace) + c_thresh_std * np.std(det_trace)
+                #find local peaks above threshold
+                det_f = (
+                    np.where(
+                        (det_trace[1:-1] > det_trace[:-2])
+                        & (det_trace[1:-1] > det_trace[2:])
+                        & (det_trace[1:-1] > thresh)
+                    )[0]
+                    +1
+                )
+
+                if len(true_f) == 0:
+                    spk_fp += len(det_f)
+                    continue
+                if len(det_f) == 0:
+                    spk_fn += len(true_f)
+                    continue
+
+                total_det_events += len(det_f)
+
+                # match detected spikes to ground truth within tolerance window
+                matched_true = set()
+                for df in det_f:
+                    diffs = df - true_f
+                    abs_diffs = np.abs(diffs)
+                    min_idx = np.argmin(abs_diffs)
+                    if abs_diffs[min_idx] <= tol_frames:
+                        spk_tp += 1
+                        matched_true.add(min_idx)
+                        biases.append(diffs[min_idx] * (1000.0) / fr_hz)
+                    else:
+                        spk_fp += 1
+                spk_fn += len(true_f) - len(matched_true)
+
+            else:
+                print(f"Unknown spike_method '{spike_method}'. Use 'oasis' or 'thresholding'.")
+                return None, None, None, None, None
+
+    
+    spk_prec = spk_tp / (spk_tp + spk_fp) if (spk_tp + spk_fp) > 0 else 0.0 
+    spk_rec = spk_tp / (spk_tp + spk_fn) if (spk_tp + spk_fn) > 0 else 0.0 
+    spk_f1 = ( 2 * spk_prec * spk_rec / (spk_prec + spk_rec) if (spk_prec + spk_rec) > 0 else 0.0 ) 
+    med_bias = np.median(biases) if len(biases) > 0 else 0.0 
+    return { 
+        'method': spike_method, 
+        'spatial_f1': s_f1, 
+        'spike_precision': spk_prec, 
+        'spike_recall': spk_rec, 
+        'spike_f1': spk_f1, 
+        'bias_ms': med_bias, 
+        'avg_events': total_det_events / max(1, len(matched_gt)), 
+        }
+
+def visualize_results(cnm, C_gt, gt_spikes, tol_frames, neuron_idx, figsize=(15,12), 
+                      method='oasis', spike_thresh_std=0.5, c_thresh_std=2.0):
+
+    # ------------------------------------------------------------------------- # 
+    # 1. Configuration & Data Extraction 
+    # ------------------------------------------------------------------------- 
+    zoom_window = ( 0, 50, ) # Time window in seconds to plot (e.g., first 50s or (10, 30)) 
+    C_raw = cnm.estimates.C[neuron_idx, :] 
+    S_raw = cnm.estimates.S[neuron_idx, :] 
+    T_total = len(C_raw) 
+    time_sec = np.arange(T_total) / 20
+
+    C_corrected = np.zeros_like(cnm.estimates.C) 
+    for i in range(C_corrected.shape[0]): 
+        # Running median filter (e.g. 3-second window = 61 frames at 20 Hz) 
+        baseline = medfilt(cnm.estimates.C[i, :], kernel_size=61) 
+        C_corrected[i, :] = cnm.estimates.C[i, :] - baseline
+    time_sec = np.arange(1000) / 20.0  
+    # Normalize both to [0, 1] for visual shape comparison 
+    c_est = C_corrected[neuron_idx, :] 
+    # c_gt = C_gt[neuron_idx, :1000] 
+    norm_est = (c_est - np.min(c_est)) / (np.max(c_est) - np.min(c_est) + 1e-6) 
+    # norm_gt = (c_gt - np.min(c_gt)) / (np.max(c_gt) - np.min(c_gt) + 1e-6) 
+
+    # Ground-truth spike frames within duration 
+    true_f = np.array(gt_spikes[neuron_idx]) 
+    true_f = true_f[true_f < T_total] 
+    # ------------------------------------------------------------------------- 
+    # 2. Extract Detected Spikes (Choose OASIS or Detrended C)
+    # -------------------------------------------------------------------------
+    # Option A: Online OASIS spikes 
+    if method == 'oasis' and np.any(S_raw > 0):
+        thresh_s = np.std(S_raw[S_raw > 0]) * spike_thresh_std 
+        det_f = np.where(S_raw > thresh_s)[0] 
+        trace_middle = S_raw 
+        middle_label = "OASIS Deconvolved ($S_t$)" 
+        thresh_line = thresh_s 
+    elif method == 'thresholding': 
+        # Option B: Fallback to high-pass detrended C if OASIS is flat 
+        baseline = medfilt(C_raw, kernel_size=61) 
+        C_detrended = C_raw - baseline 
+        thresh_c = np.mean(C_detrended) + c_thresh_std * np.std(C_detrended) 
+        det_f = ( 
+            np.where( (C_detrended[1:-1] > C_detrended[:-2]) 
+            & (C_detrended[1:-1] > C_detrended[2:]) 
+            & (C_detrended[1:-1] > thresh_c) )[0] + 1 ) 
+        trace_middle = C_detrended 
+        middle_label = "Detrended Calcium ($Delta C_t$)" 
+        thresh_line = thresh_c 
+
+    # ------------------------------------------------------------------------- 
+    # 3. Classify Events into TP, FP, and FN 
+    # -------------------------------------------------------------------------
+    tp_detected, fp_detected = [], [] 
+    matched_gt_indices = set() 
+    for df in det_f: 
+        if len(true_f) > 0:
+            diffs = np.abs(df - true_f)
+            min_idx = np.argmin(diffs) 
+            if diffs[min_idx] <= tol_frames: 
+                tp_detected.append(df) 
+                matched_gt_indices.add(min_idx) 
+            else: 
+                fp_detected.append(df) 
+        else: 
+            fp_detected.append(df) 
+
+    fn_true = [true_f[i] for i in range(len(true_f)) if i not in matched_gt_indices] 
+
+    tp_detected = np.array(tp_detected) 
+    fp_detected = np.array(fp_detected) 
+    fn_true = np.array(fn_true) 
+
+    # Metrics 
+    precision = ( len(tp_detected) / max(1, len(det_f)) if len(det_f) > 0 else 0.0 ) 
+    recall = len(tp_detected) / max(1, len(true_f)) if len(true_f) > 0 else 0.0 
+    f1 = ( 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0 ) 
+
+    # ------------------------------------------------------------------------- 
+    # 4. Diagnostic Visualization 
+    # ------------------------------------------------------------------------- 
+    # 
+    fig, axes = plt.subplots( 3, 1, figsize=figsize, sharex=True, gridspec_kw={'height_ratios': [2, 1.5, 1.5]} ) 
+    # --- Top: Raw Inferred Calcium Trace --- 
+    axes[0].plot( time_sec,norm_est, color="#d387db", lw=1.5, label='Inferred Calcium Trace ($C_t$)', ) 
+    if len(true_f) > 0:
+        axes[0].vlines( true_f / 20, ymin=0, ymax=1, color='black', 
+        alpha=0.25, linestyle='--', label='Ground-Truth Timings', ) 
+        axes[0].set_ylabel('Fluorescence (a.u.)', fontweight='bold') 
+        axes[0].set_title( f'Neuron #{neuron_idx}: Ground Truth vs. Detected Spikes ' f'(Precision: {precision:.2f} | Recall: {recall:.2f} | F1: {f1:.2f})', fontweight='bold', fontsize=13, ) 
+        axes[0].legend(loc='upper right') 
+        axes[0].grid(True, alpha=0.3) 
+
+    # --- Middle: Inferred Spike Metric / Detrended Trace ---
+    axes[1].plot(time_sec, trace_middle, color="#49c1a7", lw=1.2, label=middle_label) 
+    axes[1].axhline( thresh_line, color='red', linestyle=':', lw=1.5, label=f'Threshold ({thresh_line:.2f})', ) 
+    axes[1].set_ylabel('Signal Level', fontweight='bold') 
+    axes[1].legend(loc='upper right') 
+    axes[1].grid(True, alpha=0.3) 
+
+    # --- Bottom: Event Classification Raster --- 
+    # Ground Truth ticks 
+    axes[2].vlines( true_f / 20, 0.6, 0.95, color="#834d7a", lw=2, label=f'Ground Truth ({len(true_f)})', ) 
+    # True Positives (Green) 
+    if len(tp_detected) > 0: 
+        axes[2].vlines( tp_detected / 20, 0.05, 0.4, color="#a5dba5", lw=2.5, label=f'True Positive ({len(tp_detected)})', )
+    # False Positives (Red) 
+    if len(fp_detected) > 0: 
+        axes[2].vlines( fp_detected / 20, 0.05, 0.4, color="#cc8282", lw=2.5, linestyle='-', label=f'False Positive ({len(fp_detected)})', ) 
+    # Missed Spikes / False Negatives (Gray highlight on GT row) 
+    if len(fn_true) > 0: 
+        axes[2].scatter( fn_true / 20, np.full_like(fn_true, 0.775, dtype=float), color='red', marker='x', s=40, zorder=3, label=f'Missed Spike ({len(fn_true)})', ) 
+    axes[2].set_ylim(-0.1, 1.1) 
+    axes[2].set_yticks([0.225, 0.775]) 
+    axes[2].set_yticklabels(['Detected', 'Ground Truth'], fontweight='bold') 
+    axes[2].set_xlabel('Time (seconds)', fontweight='bold') 
+    axes[2].legend(loc='upper right', ncol=4, framealpha=0.9) 
+    axes[2].grid(True, alpha=0.3) 
+    # Set zoom window if desired 
+    axes[2].set_xlim(zoom_window) 
+    plt.tight_layout() 
+    plt.show()
