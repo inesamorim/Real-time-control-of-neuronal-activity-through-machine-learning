@@ -191,7 +191,8 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
         'ring_size_factor': ring_size_factor,
     })
 
-    # Disable 2P CNN soma classifier so 1P ring-subtracted footprints aren't rejected
+    # Disable the 2P CNN soma classifier for OnACID-E: ring-subtracted 1P
+    # footprints otherwise get rejected during initialize_online().
     opts.set('quality', {
         'use_cnn': False,
         'min_SNR': min_snr,
@@ -265,9 +266,10 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
     num_found = cnm.estimates.A.shape[1] 
     
     # Reconstruct S matrix 
-    S_on = np.zeros_like(cnm.estimates.C_on[:num_found, :]) 
-    cnm.estimates.C = cnm.estimates.C_on[:num_found, :] 
-    for idx, oasis_inst in zip(range(num_found), cnm.estimates.OASISinstances): 
+    S_on = np.zeros_like(cnm.estimates.C_on[nb:nb + num_found, :])
+    nb = cnm.params.get('init', 'nb')
+    cnm.estimates.C = cnm.estimates.C_on[nb:nb + num_found, :]
+    for idx, oasis_inst in zip(range(num_found), cnm.estimates.OASISinstances):
         if hasattr(oasis_inst, "s"): 
             s_trace = np.array(oasis_inst.s) 
             S_on[idx, : len(s_trace)] = s_trace 
@@ -275,7 +277,7 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
     cnm.estimates.S = S_on 
     
     # --- PRINT BENCHMARK SUMMARY --- 
-    print("n" + "=" * 55) 
+    print("\n" + "=" * 55)
     print("ONACID PERFORMANCE BENCHMARK SUMMARY") 
     print("=" * 55) 
     print(f"Ground-Truth Neurons: {A_gt.shape[1]}") 
@@ -419,7 +421,7 @@ def evaluate_onacid_results(
         A_found = np.asarray(A_found)
     if spr.issparse(A_gt): 
         A_gt = A_gt.toarray()
-    elif isinstance(A_found, np.matrix):
+    elif isinstance(A_gt, np.matrix):
         A_gt = np.asarray(A_gt)
     n_gt = A_gt.shape[1]
     n_det = A_found.shape[1]
@@ -479,8 +481,9 @@ def evaluate_onacid_results(
             # Strategy A: Use OASIS Inferred Spikes (S)
             if spike_method == 'oasis' and S_found is not None:
                 s_trace = S_found[d, :]
-                thresh = np.std(s_trace[s_trace > 0]) * spike_thresh_std if np.any(s_trace > 0) else 0.01
-                det_f = np.where(s_trace < thresh)[0]
+                positive = s_trace[s_trace > 0]
+                thresh = np.std(positive) * spike_thresh_std if positive.size else 0.01
+                det_f = np.where(s_trace > thresh)[0]
 
             # Strategy B: Use Calcium Trace Peaks  Thresholding (C)
             elif spike_method == 'thresholding':
@@ -496,32 +499,31 @@ def evaluate_onacid_results(
                     +1
                 )
 
-                if len(true_f) == 0:
-                    spk_fp += len(det_f)
-                    continue
-                if len(det_f) == 0:
-                    spk_fn += len(true_f)
-                    continue
-
-                total_det_events += len(det_f)
-
-                # match detected spikes to ground truth within tolerance window
-                matched_true = set()
-                for df in det_f:
-                    diffs = df - true_f
-                    abs_diffs = np.abs(diffs)
-                    min_idx = np.argmin(abs_diffs)
-                    if abs_diffs[min_idx] <= tol_frames:
-                        spk_tp += 1
-                        matched_true.add(min_idx)
-                        biases.append(diffs[min_idx] * (1000.0) / fr_hz)
-                    else:
-                        spk_fp += 1
-                spk_fn += len(true_f) - len(matched_true)
-
             else:
                 print(f"Unknown spike_method '{spike_method}'. Use 'oasis' or 'thresholding'.")
                 return None, None, None, None, None
+
+            if len(true_f) == 0:
+                spk_fp += len(det_f)
+                continue
+            if len(det_f) == 0:
+                spk_fn += len(true_f)
+                continue
+
+            total_det_events += len(det_f)
+
+            matched_true = set()
+            for df in det_f:
+                diffs = df - true_f
+                abs_diffs = np.abs(diffs)
+                min_idx = np.argmin(abs_diffs)
+                if abs_diffs[min_idx] <= tol_frames:
+                    spk_tp += 1
+                    matched_true.add(min_idx)
+                    biases.append(diffs[min_idx] * (1000.0) / fr_hz)
+                else:
+                    spk_fp += 1
+            spk_fn += len(true_f) - len(matched_true)
 
     
     spk_prec = spk_tp / (spk_tp + spk_fp) if (spk_tp + spk_fp) > 0 else 0.0 
