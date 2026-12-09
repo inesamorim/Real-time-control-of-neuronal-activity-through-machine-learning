@@ -113,7 +113,8 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
                         rval_thr=0.9, N_peaks=10, s_min=-2, lb=100, gSig=(6,6), gSiz=(13,13), K=10, decay_time=0.1,
                         min_corr=0.6, min_pnr=4.0, min_snr=5, ring_size_factor=1.4, d_view=None, ssub=1, tsub=1,
                         update_num_comp=True, motion_correct=True, is_cnmfe = True,
-                        drop_frames=False, deadline_pct=0.75):
+                        drop_frames=False, deadline_pct=0.75, check_periodicity=False, periodicity_threshold_ms=None,
+                        dist_shape_update = True, max_comp_update_shape=0):
     """Runs OnACID streaming analysis on the synthetic movie and benchmarks execution."""
     if not CAIMAN_AVAILABLE:
         print("CaImAn is not installed in the current environment.")
@@ -214,7 +215,9 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
         'motion_correct': motion_correct,
         'use_cnn': False,
         'thresh_CNN_noisy': 0.0,
-        'expected_comps': 500
+        'expected_comps': 500,
+        'dist_shape_update': dist_shape_update,
+        'max_comp_update_shape': max_comp_update_shape,
     })
     
     cnm = OnACID(params=opts, dview=d_view)
@@ -298,6 +301,14 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
     print("=" * 55) 
 
     plot_onacid_latency_distribution(frame_latencies, fr_hz)
+    if check_periodicity:
+        analyze_latency_periodicity(
+            frame_latencies,
+            fr_hz=fr_hz,
+            init_batch=init_batch,
+            threshold_ms=periodicity_threshold_ms,
+            plot=True,
+        )
     
     return cnm, cn_filter, pnr, images, frame_latencies
 
@@ -327,6 +338,71 @@ def plot_onacid_latency_distribution(frame_latencies, fr_hz=20.0, figsize=(7, 4)
     fig.tight_layout()
     return fig, ax
 
+def analyze_latency_periodicity(frame_latencies, fr_hz=20.0, init_batch=500, threshold_ms=None, plot=True, figsize=(10, 4), dpi=120):
+    """Analyzes the periodicity of slow frames exceeding `threshold_ms`."""
+    latencies = np.asarray(frame_latencies, dtype=float)
+    budget_ms = 1000.0 / fr_hz
+    thr = budget_ms if threshold_ms is None else float(threshold_ms)
+
+    slow_rel_idx = np.flatnonzero(latencies > thr)
+    slow_abs_idx = slow_rel_idx + init_batch
+    intervals = np.diff(slow_rel_idx)
+
+    print("\n" + "-" * 55)
+    print(f"LATENCY SPIKE PERIODICITY (Threshold: {thr:.2f} ms)")
+    print("-" * 55)
+    print(f"Slow frames count: {len(slow_rel_idx)} / {len(latencies)}")
+
+    if len(intervals) > 0:
+        unique_diffs, counts = np.unique(intervals, return_counts=True)
+        modal_interval = unique_diffs[np.argmax(counts)]
+        cv = np.std(intervals) / np.mean(intervals) if np.mean(intervals) > 0 else np.nan
+        print(f"Mean interval:     {np.mean(intervals):.2f} frames ({np.mean(intervals) / fr_hz:.2f} s)")
+        print(f"Median interval:   {np.median(intervals):.2f} frames ({np.median(intervals) / fr_hz:.2f} s)")
+        print(f"Modal interval:    {modal_interval} frames (occurred {np.max(counts)}/{len(intervals)} times)")
+        print(f"Min / Max gap:     {np.min(intervals)} / {np.max(intervals)} frames")
+        print(f"Interval CV:       {cv:.3f}  (0 = strictly periodic, ~1 = random/Poisson)")
+        print(f"First 15 intervals:{intervals[:15].tolist()}")
+    else:
+        print("Fewer than 2 slow frames found; cannot compute inter-spike intervals.")
+    print("-" * 55)
+
+    if plot:
+        fig, axes = plt.subplots(1, 2, figsize=figsize, dpi=dpi)
+
+        # Left: Latency time series across frames
+        frames = np.arange(init_batch, init_batch + len(latencies))
+        axes[0].plot(frames, latencies, color="#32533B", lw=0.9, alpha=0.85)
+        axes[0].axhline(thr, color="#E08185", linestyle="--", lw=1.5, label=f"Threshold ({thr:.1f} ms)")
+        if len(slow_abs_idx) > 0:
+            axes[0].scatter(slow_abs_idx, latencies[slow_rel_idx], color="#E08185", s=22, zorder=3, label="Slow frames")
+        axes[0].set_title("Per-Frame Latency Over Time")
+        axes[0].set_xlabel("Frame index")
+        axes[0].set_ylabel("Processing time (ms)")
+        axes[0].legend(fontsize=8)
+
+        # Right: Histogram of frame intervals between slow frames
+        if len(intervals) > 0:
+            axes[1].hist(intervals, bins="auto", color="#E5BCEB", edgecolor="white")
+            axes[1].axvline(np.median(intervals), color="#32533B", linestyle=":", lw=2,
+                            label=f"Median ({np.median(intervals):.1f} frames)")
+            axes[1].legend(fontsize=8)
+        else:
+            axes[1].text(0.5, 0.5, "Not enough spikes\nfor interval histogram",
+                         ha="center", va="center", transform=axes[1].transAxes)
+        axes[1].set_title("Intervals Between Slow Frames")
+        axes[1].set_xlabel("Gap (frames)")
+        axes[1].set_ylabel("Count")
+
+        fig.suptitle("OnACID Slow-Frame Periodicity", fontweight="bold")
+        fig.tight_layout()
+        plt.show()
+
+    return {
+        "slow_frame_indices": slow_abs_idx,
+        "intervals_frames": intervals,
+        "threshold_ms": thr,
+    }
 
 def plot_onacid_footprints(
     bg_image,
@@ -662,3 +738,39 @@ def visualize_results(cnm, C_gt, gt_spikes, tol_frames, neuron_idx, figsize=(15,
     axes[2].set_xlim(zoom_window) 
     plt.tight_layout() 
     plt.show()
+
+
+from scipy.optimize import linear_sum_assignment
+
+
+def evaluate_staggered_discovery(A_gt, cnm_oa, gt_spikes, init_batch=500, fr_hz=20.0, jaccard_thr=0.2):
+    """
+    Separately evaluates spatial recovery for:
+      - Initial cohort (first spike < init_batch)
+      - Late-onset cohort (first spike >= init_batch)
+    """
+    A_gt_d = A_gt.toarray() if hasattr(A_gt, "toarray") else np.asarray(A_gt, dtype=np.float32)
+    A_oa_d = cnm_oa.estimates.A.toarray() if hasattr(cnm_oa.estimates.A, "toarray") else np.asarray(cnm_oa.estimates.A, dtype=np.float32)
+
+    gt_bin = A_gt_d > (0.2 * A_gt_d.max(axis=0, keepdims=True))
+    oa_bin = A_oa_d > (0.2 * A_oa_d.max(axis=0, keepdims=True))
+
+    inter = gt_bin.T.astype(np.float32) @ oa_bin.astype(np.float32)
+    union = gt_bin.sum(axis=0)[:, None] + oa_bin.sum(axis=0)[None, :] - inter
+    iou = inter / np.maximum(union, 1e-8)
+
+    gt_idx, oa_idx = linear_sum_assignment(-iou)
+    matched_gt = set(gt_idx[iou[gt_idx, oa_idx] >= jaccard_thr])
+
+    first_spikes = np.array([gt_spikes[k][0] if len(gt_spikes[k]) > 0 else -1 for k in range(A_gt_d.shape[1])])
+    init_ids = [k for k in range(len(first_spikes)) if 0 <= first_spikes[k] < init_batch]
+    late_ids = [k for k in range(len(first_spikes)) if first_spikes[k] >= init_batch]
+
+    init_found = sum(k in matched_gt for k in init_ids)
+    late_found = sum(k in matched_gt for k in late_ids)
+    false_pos = A_oa_d.shape[1] - len(matched_gt)
+
+    print(f"Total Extracted ROIs:   {A_oa_d.shape[1]} (False Positives: {false_pos})")
+    print(f"Initial Cohort (<{init_batch}f): {init_found}/{len(init_ids)} ({init_found/max(len(init_ids),1)*100:.1f}%)")
+    print(f"Late Cohort (>={init_batch}f):   {late_found}/{len(late_ids)} ({late_found/max(len(late_ids),1)*100:.1f}%)")
+    return {"init_recall": init_found / max(len(init_ids), 1), "late_recall": late_found / max(len(late_ids), 1), "fp": false_pos}

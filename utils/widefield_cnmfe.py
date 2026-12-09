@@ -51,6 +51,9 @@ def generate_1p_widefield_movie(
     use_photobleaching=False,
     bleach_tau_s=150.0,
     seed=42,
+    late_onset_frac = 0.4,
+    late_onset_window = (550, 1500),
+    start_frames = None,
     return_components=False,
 ):
     """
@@ -62,6 +65,18 @@ def generate_1p_widefield_movie(
     T = int(dur_s * fr_hz)
 
     h, tau_r = make_kernel(tau_d_ms=97.2, t_peak_ms=24.8)
+
+    # Determine per-neuron onset frames
+    if start_frames is None:
+        start_frames = np.zeros(num_neurons, dtype=int)
+        n_late = int(round(num_neurons * late_onset_frac))
+        if n_late > 0:
+            low, high = late_onset_window
+            high = min(high, max(low + 1, T - int(5 * fr_hz)))  # leave >=5s of activity
+            start_frames[-n_late:] = np.sort(rng.integers(low, high, size=n_late))
+            print(f"Late-onset neurons (n={n_late}) start at frames: {start_frames[-n_late:]}")
+    else:
+        start_frames = np.asarray(start_frames, dtype=int)
 
     # Optional: Photobleaching
     t_sec = np.arange(T) / fr_hz
@@ -89,7 +104,9 @@ def generate_1p_widefield_movie(
     noise_sd = f0 * amplitude / snr
 
     for k in range(num_neurons):
-        spikes = make_spike_train(firing_rate_hz, dur_s, rng, start_frame=0, fr_hz=fr_hz)
+        sf_k = int(start_frames[k])
+        spikes = make_spike_train(firing_rate_hz, dur_s, rng, start_frame=sf_k, fr_hz=fr_hz)
+        # spikes = make_spike_train(firing_rate_hz, dur_s, rng, start_frame=0, fr_hz=fr_hz)
         calcium = np.convolve(spikes.astype(float), h)[: len(spikes)]
         spf = samples_per_frame(fr_hz)
         n_f = len(calcium) // spf
