@@ -114,7 +114,7 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
                         min_corr=0.6, min_pnr=4.0, min_snr=5, ring_size_factor=1.4, d_view=None, ssub=1, tsub=1,
                         update_num_comp=True, motion_correct=True, is_cnmfe = True,
                         drop_frames=False, deadline_pct=0.75, check_periodicity=False, periodicity_threshold_ms=None,
-                        dist_shape_update = True, max_comp_update_shape=0):
+                        dist_shape_update = True, max_comp_update_shape=0, overseed_prune=False):
     """Runs OnACID streaming analysis on the synthetic movie and benchmarks execution."""
     if not CAIMAN_AVAILABLE:
         print("CaImAn is not installed in the current environment.")
@@ -126,7 +126,7 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
         nb = 0
     else:
         method_init = 'greedy_roi'
-        nb = 1
+        nb = 3
         
     d1, d2, T = Y_movie.shape if Y_movie.ndim == 3 and Y_movie.shape[2] != Y_movie.shape[0] else (Y_movie.shape[1], Y_movie.shape[2], Y_movie.shape[0])
 
@@ -139,11 +139,18 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
     else: 
         movie_frames = Y_movie 
     
-    # 2. Save NumPy array to a temporary disk TIFF 
+    # 1. Keep only the initialization window for disk memmap creation
+    init_frames = (
+        np.moveaxis(Y_movie[:, :, :init_batch], -1, 0)
+        if Y_movie.shape[-1] == T
+        else Y_movie[:init_batch]
+    )
+
+    # 2. Save only init_batch frames to temporary TIFF & memmap
     run_id = uuid.uuid4().hex
     temp_tif = os.path.abspath(f"temp_cnmfe_movie_{run_id}.tif")
     try:
-        tifffile.imwrite(temp_tif, movie_frames.astype(np.float32))
+        tifffile.imwrite(temp_tif, init_frames.astype(np.float32))
         filename_raw = cm.save_memmap(
             [temp_tif],
             base_name=f"cnmfe_synth_movie_{run_id}",
@@ -153,20 +160,15 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
         if os.path.exists(temp_tif):
             os.remove(temp_tif)
 
-    # 3. Pass file path string to CaImAn's save_memmap 
-    Yr, dims, T = cm.load_memmap(filename_raw)
-    images = Yr.T.reshape((T,) + dims, order="F")
-    # images = cm.load(filename_raw)
-    # print(type(images))
-    images.filename = filename_raw
-    if isinstance(images.filename, (list, tuple)):
-        images.filename = images.filename[0]
-    
+    Yr, dims, T_init = cm.load_memmap(filename_raw)
+    images = Yr.T.reshape((T_init,) + dims, order="F")
+    images.filename = filename_raw[0] if isinstance(filename_raw, (list, tuple)) else filename_raw
+        
     
 
     # 4. Compute 1P Correlation & PNR Summary Maps for footprint plotting 
     print("Computing correlation and PNR summary maps for initialization...") 
-    cn_filter, pnr = cm.summary_images.correlation_pnr( images[:init_batch].transpose(1,2,0), gSig=gSig[0] )
+    cn_filter, pnr = cm.summary_images.correlation_pnr( images[:init_batch:tsub].transpose(1,2,0), gSig=gSig[0] )
 
     # Create CNMFParams object
     opts = params.CNMFParams()
@@ -218,6 +220,9 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
         'expected_comps': 500,
         'dist_shape_update': dist_shape_update,
         'max_comp_update_shape': max_comp_update_shape,
+        'use_corr_img': False,
+        'ds_factor': 1,
+        'min_num_trial': 10
     })
     
     cnm = OnACID(params=opts, dview=d_view)
@@ -234,7 +239,40 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
             cnm.estimates.YrA = cnm.estimates.YrA[:, None]
 
     print(f"1. Initializing OnACID batch phase on first {init_batch} frames (K={K})...")
-    cnm.initialize_online()
+    cnm.initialize_online(T=T)
+
+    import scipy.sparse as spr
+
+    if overseed_prune and cnm.estimates.A is not None and cnm.estimates.A.shape[1] > 0:
+        n_before = cnm.estimates.A.shape[1]
+
+        # evaluate_components() expects a sparse matrix with .tocsc()
+        if not spr.issparse(cnm.estimates.A):
+            cnm.estimates.A = spr.csc_matrix(np.asarray(cnm.estimates.A))
+
+        cnm.estimates.evaluate_components(images[:init_batch], cnm.params, dview=d_view)
+        cnm.estimates.select_components(use_object=True)
+        n_after = cnm.estimates.A.shape[1]
+        print(f"   Pruned over-seeded components: {n_before} -> {n_after} accepted neurons")
+
+        # Rebuild OnACID's internal C_on / OASIS / sufficient-stats buffers for the pruned A
+        if n_after > 0:
+            if spr.issparse(cnm.estimates.A):
+                cnm.estimates.A = cnm.estimates.A.toarray()
+            cnm.params.set('online', {'init_method': 'seeded'})
+            cnm.initialize_online(T=T)
+
+    
+    # Re-check YrA after initialize_online just in case
+    if hasattr(cnm, 'estimates') and hasattr(cnm.estimates, 'YrA'):
+        if cnm.estimates.YrA is not None and getattr(cnm.estimates.YrA, 'ndim', 0) == 1:
+            cnm.estimates.YrA = cnm.estimates.YrA[:, None]
+
+    # Warm-up transition frame (t = init_batch): treated as offline setup,
+    # excluded from online outputs and latency/drop calculations
+    if init_batch < T:
+        warmup_frame = Y_movie[:, :, init_batch]
+        cnm.fit_next(init_batch, warmup_frame.ravel(order="F"))
 
     # Re-check YrA after initialize_online just in case
     if hasattr(cnm, 'estimates') and hasattr(cnm.estimates, 'YrA'):
@@ -272,10 +310,12 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
     S_on = np.zeros_like(cnm.estimates.C_on[nb:nb + num_found, :])
     nb = cnm.params.get('init', 'nb')
     cnm.estimates.C = cnm.estimates.C_on[nb:nb + num_found, :]
+    n_cols = S_on.shape[1]
     for idx, oasis_inst in zip(range(num_found), cnm.estimates.OASISinstances):
-        if hasattr(oasis_inst, "s"): 
-            s_trace = np.array(oasis_inst.s) 
-            S_on[idx, : len(s_trace)] = s_trace 
+        if hasattr(oasis_inst, "s"):
+            s_trace = np.asarray(oasis_inst.s).ravel()
+            n_copy = min(len(s_trace), n_cols)
+            S_on[idx, :n_copy] = s_trace[:n_copy] 
         
     cnm.estimates.S = S_on 
     
@@ -413,10 +453,17 @@ def plot_onacid_footprints(
     only_accepted=False,
     contour_threshold=0.2,
     show_centroids=True,
+    A_gt=None,
+    show_ground_truth=True,
+    gt_marker_size=50,
 ):
     """
     Plots ONLY the spatial footprints discovered by OnACID / OnACID-E
-    on top of the background summary map (clean view without GT clutter).
+    on top of the background summary map, with optional ground-truth ROIs.
+
+    A_gt : ndarray or sparse matrix, shape (d1*d2, n_gt), optional
+        Ground-truth spatial footprints. One red marker is plotted at the
+        centroid (maximum-weight pixel) of each non-empty footprint.
     """
     fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
     ax.imshow(bg_image, cmap="gray", origin="lower")
@@ -449,7 +496,7 @@ def plot_onacid_footprints(
                 ax.contour(
                     spatial_2d,
                     levels=[contour_threshold * max_val],
-                    colors="#00FF66",
+                    colors="#62BE87",
                     linewidths=1.4,
                 )
                 if show_centroids:
@@ -461,23 +508,120 @@ def plot_onacid_footprints(
             ax.scatter(
                 centroids_x,
                 centroids_y,
-                color="#00FF66",
-                s=18,
+                color="#65E698",
+                s=100,
                 alpha=0.85,
                 label=f"Discovered ROIs ({num_found})",
             )
 
-    full_title = f"{title} ({num_found} Found)"
+    num_ground_truth = 0
+    if A_gt is not None and show_ground_truth:
+        A_gt_mat = A_gt.toarray() if spr.issparse(A_gt) else np.asarray(A_gt)
+        d1, d2 = bg_image.shape
+
+        if A_gt_mat.ndim != 2:
+            raise ValueError(f"Expected 2D A_gt, got shape {A_gt_mat.shape}")
+        if A_gt_mat.shape[0] != d1 * d2:
+            raise ValueError(
+                f"Ground-truth footprint size ({A_gt_mat.shape[0]}) does not match "
+                f"background dimensions ({d1}x{d2} = {d1 * d2})."
+            )
+
+        gt_x, gt_y = [], []
+        for k in range(A_gt_mat.shape[1]):
+            spatial_2d = A_gt_mat[:, k].reshape((d1, d2), order="F")
+            max_val = np.max(spatial_2d)
+            if max_val > 0:
+                cy, cx = np.unravel_index(np.argmax(spatial_2d), (d1, d2))
+                gt_x.append(cx)
+                gt_y.append(cy)
+                num_ground_truth += 1
+
+        if gt_x:
+            ax.scatter(
+                gt_x,
+                gt_y,
+                color="#A42FE7",
+                marker="o",
+                s=gt_marker_size,
+                alpha=0.9,
+                edgecolors="darkred",
+                linewidths=0.8,
+                label=f"Ground-truth ROIs ({num_ground_truth})",
+                zorder=5,
+            )
+
+    full_title = f"{title} ({num_found} Found"
+    if show_ground_truth and A_gt is not None:
+        full_title += f", {num_ground_truth} Ground Truth"
+    full_title += ")"
     if only_accepted:
         full_title += " [Accepted]"
     ax.set_title(full_title, fontweight="bold", fontsize=12)
-    if num_found > 0 and show_centroids:
+    if (num_found > 0 and show_centroids) or num_ground_truth > 0:
         ax.legend(loc="upper right", frameon=True, facecolor="black", labelcolor="white")
 
     ax.axis("off")
     plt.tight_layout()
     return fig, ax
     
+
+def extract_matched_spatial_weights(A_gt, cnm, jaccard_thr=0.2):
+    """Return normalized matched footprints and their ground-truth neuron IDs."""
+    if A_gt is None:
+        raise ValueError("A_gt must be provided.")
+    if cnm is None or getattr(cnm, "estimates", None) is None:
+        raise ValueError("cnm must contain estimates.A.")
+
+    A_found = getattr(cnm.estimates, "A", None)
+    if A_found is None:
+        raise ValueError("cnm.estimates.A must be provided.")
+
+    A_gt = A_gt.toarray() if spr.issparse(A_gt) else np.asarray(A_gt)
+    A_found = A_found.toarray() if spr.issparse(A_found) else np.asarray(A_found)
+    if A_gt.ndim != 2 or A_found.ndim != 2:
+        raise ValueError("A_gt and cnm.estimates.A must be two-dimensional.")
+    if A_gt.shape[0] != A_found.shape[0]:
+        raise ValueError("A_gt and cnm.estimates.A must share the same pixels.")
+
+    jaccard_thr = float(jaccard_thr)
+    if not np.isfinite(jaccard_thr) or not 0.0 <= jaccard_thr <= 1.0:
+        raise ValueError("jaccard_thr must be between 0 and 1.")
+
+    n_pixels, n_gt = A_gt.shape
+    n_found = A_found.shape[1]
+    if n_gt == 0 or n_found == 0:
+        empty_weights = np.empty((n_pixels, 0), dtype=np.float32)
+        return empty_weights, np.empty(0, dtype=np.int64)
+
+    gt_masks = A_gt > 0.2 * np.max(A_gt, axis=0, keepdims=True)
+    found_masks = A_found > 0.2 * np.max(A_found, axis=0, keepdims=True)
+    intersections = gt_masks.T.astype(np.float32) @ found_masks.astype(np.float32)
+    unions = (
+        gt_masks.sum(axis=0)[:, None]
+        + found_masks.sum(axis=0)[None, :]
+        - intersections
+    )
+    jaccard = np.divide(
+        intersections,
+        unions,
+        out=np.zeros_like(intersections),
+        where=unions > 0,
+    )
+
+    assignment_scores = np.where(jaccard >= jaccard_thr, jaccard, 0.0)
+    gt_ids, found_ids = linear_sum_assignment(-assignment_scores)
+    matched = jaccard[gt_ids, found_ids] >= jaccard_thr
+    gt_ids = gt_ids[matched]
+    found_ids = found_ids[matched]
+
+    order = np.argsort(gt_ids)
+    gt_ids = gt_ids[order].astype(np.int64, copy=False)
+    found_ids = found_ids[order]
+    W = np.maximum(A_found[:, found_ids], 0.0).astype(np.float32)
+    W /= np.maximum(W.sum(axis=0, keepdims=True), 1e-8)
+    return W, gt_ids
+
 
 def evaluate_onacid_results(
         A_found, A_gt, C_found, C_gt = None, gt_spikes=None,
