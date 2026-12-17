@@ -29,6 +29,11 @@ from caiman.source_extraction.cnmf.cnmf import CNMF
 from caiman.source_extraction.cnmf.online_cnmf import OnACID
 from caiman.summary_images import correlation_pnr
 
+from pathlib import Path
+import h5py
+import scipy.io as sio
+
+
 from .trace_construction import make_kernel, make_spike_train, samples_per_frame, spike_frames
 from .spike_deconvolution_baseline import plot_single_heatmap, plot_summary_grid  # noqa: F401  (re-exported heatmap helpers)
 
@@ -55,6 +60,11 @@ def generate_1p_widefield_movie(
     late_onset_window = (550, 1500),
     start_frames = None,
     return_components=False,
+    # --- Saving options ---
+    save_dir=None,
+    save_name=None,
+    save_meta=True,
+    mask_bin_thr=0.2,
 ):
     """
     Synthesizes 1P Widefield movie matrix Y = A*C + B_1P + E.
@@ -140,6 +150,48 @@ def generate_1p_widefield_movie(
     # Combined 1P Movie Matrix: Y = A*C + B_1P + E
     Y_flat = signal_movie_flat + B_1P_flat + E
     Y_movie = Y_flat.reshape((d1, d2, T), order="F")
+
+    # Optional: Save to disk in SUNS format (+ optional GT metadata)
+    if save_dir is not None:
+        save_root = Path(save_dir)
+        dir_data = save_root / "data"
+        dir_masks = save_root / "GT Masks"
+        dir_data.mkdir(parents=True, exist_ok=True)
+        dir_masks.mkdir(parents=True, exist_ok=True)
+
+        name = save_name or f"syn_1p_n{num_neurons}_snr{snr:g}_seed{seed}"
+
+        # Movie as (T, d1, d2) float32 at root of .h5
+        h5_path = dir_data / f"{name}.h5"
+        with h5py.File(h5_path, "w") as f:
+            f.create_dataset("mov", data=np.moveaxis(Y_movie, -1, 0).astype(np.float32))
+
+        # Binary GT masks as (num_neurons, d1, d2) uint8 in FinalMasks_*.mat
+        masks = np.zeros((num_neurons, d1, d2), dtype=np.uint8)
+        for k in range(num_neurons):
+            fp = A_gt[:, k].reshape((d1, d2), order="F")
+            if fp.max() > 0:
+                masks[k] = (fp > mask_bin_thr * fp.max()).astype(np.uint8)
+
+        mat_path = dir_masks / f"FinalMasks_{name}.mat"
+        sio.savemat(str(mat_path), {"FinalMasks": masks})
+
+        print(f"Saved SUNS movie: {h5_path} | shape={(T, d1, d2)}")
+        print(f"Saved SUNS masks: {mat_path} | shape={masks.shape}")
+
+        if save_meta:
+            dir_meta = save_root / "gt_meta"
+            dir_meta.mkdir(parents=True, exist_ok=True)
+            meta_path = dir_meta / f"{name}.npz"
+            np.savez(
+                meta_path,
+                A_gt=A_gt.astype(np.float32),
+                c_gt_movie=c_gt_movie.astype(np.float32),
+                centers=centers.astype(np.float32),
+                start_frames=start_frames.astype(np.int32),
+                ground_truth_spikes=np.array(ground_truth_spikes, dtype=object),
+            )
+            print(f"Saved GT metadata: {meta_path}")
 
     if return_components:
         A_only_2d = np.max(A_gt, axis=1).reshape((d1, d2), order="F")

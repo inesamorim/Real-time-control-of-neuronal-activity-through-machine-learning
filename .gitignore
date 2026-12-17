@@ -1,6 +1,9 @@
 test_data/
 results/
 CascadeTorch/
+Shallow-UNet-Neuron-Segmentation_SUNS/
+suns_experiments/
+wisdom/
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

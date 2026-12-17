@@ -114,7 +114,8 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
                         min_corr=0.6, min_pnr=4.0, min_snr=5, ring_size_factor=1.4, d_view=None, ssub=1, tsub=1,
                         update_num_comp=True, motion_correct=True, is_cnmfe = True,
                         drop_frames=False, deadline_pct=0.75, check_periodicity=False, periodicity_threshold_ms=None,
-                        dist_shape_update = True, max_comp_update_shape=0, overseed_prune=False):
+                        dist_shape_update = True, max_comp_update_shape=0, overseed_prune=False, rval_thr_online=0.9, min_snr_online=5.0,
+                        compute_summary_maps=True):
     """Runs OnACID streaming analysis on the synthetic movie and benchmarks execution."""
     if not CAIMAN_AVAILABLE:
         print("CaImAn is not installed in the current environment.")
@@ -167,9 +168,15 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
     
 
     # 4. Compute 1P Correlation & PNR Summary Maps for footprint plotting 
-    print("Computing correlation and PNR summary maps for initialization...") 
-    cn_filter, pnr = cm.summary_images.correlation_pnr( images[:init_batch:tsub].transpose(1,2,0), gSig=gSig[0] )
+    if compute_summary_maps:
+        print("Computing correlation and PNR summary maps for footprint plotting...")
+        cn_filter, pnr = cm.summary_images.correlation_pnr(
+            images[:init_batch:tsub].transpose(1, 2, 0), gSig=gSig[0]
+        )
+    else:
+        cn_filter, pnr = None, None
 
+    start_time = time.perf_counter()
     # Create CNMFParams object
     opts = params.CNMFParams()
 
@@ -208,8 +215,8 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
 
     # Online Streaming Params (disable online CNN screening as well)
     opts.set('online', {
-        'rval_thr': rval_thr,
-        'min_SNR': min_snr,
+        'rval_thr': rval_thr_online,
+        'min_SNR': min_snr_online,
         's_min': s_min,
         'epochs': 1,
         'update_num_comps': update_num_comp,
@@ -222,7 +229,7 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
         'max_comp_update_shape': max_comp_update_shape,
         'use_corr_img': False,
         'ds_factor': 1,
-        'min_num_trial': 10
+        'min_num_trial': 30
     })
     
     cnm = OnACID(params=opts, dview=d_view)
@@ -240,8 +247,6 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
 
     print(f"1. Initializing OnACID batch phase on first {init_batch} frames (K={K})...")
     cnm.initialize_online(T=T)
-
-    import scipy.sparse as spr
 
     if overseed_prune and cnm.estimates.A is not None and cnm.estimates.A.shape[1] > 0:
         n_before = cnm.estimates.A.shape[1]
@@ -262,11 +267,7 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
             cnm.params.set('online', {'init_method': 'seeded'})
             cnm.initialize_online(T=T)
 
-    
-    # Re-check YrA after initialize_online just in case
-    if hasattr(cnm, 'estimates') and hasattr(cnm.estimates, 'YrA'):
-        if cnm.estimates.YrA is not None and getattr(cnm.estimates.YrA, 'ndim', 0) == 1:
-            cnm.estimates.YrA = cnm.estimates.YrA[:, None]
+
 
     # Warm-up transition frame (t = init_batch): treated as offline setup,
     # excluded from online outputs and latency/drop calculations
@@ -278,7 +279,11 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
     if hasattr(cnm, 'estimates') and hasattr(cnm.estimates, 'YrA'):
         if cnm.estimates.YrA is not None and getattr(cnm.estimates.YrA, 'ndim', 0) == 1:
             cnm.estimates.YrA = cnm.estimates.YrA[:, None]
-    
+
+    elapsed = time.perf_counter() - start_time
+    elapsed_minutes = int(elapsed // 60)
+    elapsed_seconds = int(elapsed % 60)
+    print(f"OnACID initialization complete in {elapsed_minutes} minutes and {elapsed_seconds} seconds. Initialization frames: {init_batch}.")
     print("2. Running streaming frame-by-frame loop...")
     frame_latencies = []
     # frame_latencies = [] 
@@ -299,7 +304,20 @@ def run_onacid_pipeline(Y_movie, A_gt, C_gt, gt_spikes, fr_hz=20.0, init_batch=5
                 # Exclude a frame arriving exactly as processing completes.
                 frames_to_drop = max(0, int(np.ceil(t_elapsed / budget_ms)) - 1)
         frame_latencies.append(t_elapsed)
-        
+
+    # Sync final online-discovered components from Ab / C_on back into estimates.A and estimates.C
+    if hasattr(cnm.estimates, 'Ab') and cnm.estimates.Ab is not None:
+        nb_final = cnm.M - cnm.N
+        Ab_csc = spr.csc_matrix(cnm.estimates.Ab)
+        cnm.estimates.b = Ab_csc[:, :nb_final].toarray()
+        cnm.estimates.A = Ab_csc[:, nb_final:]
+        if hasattr(cnm.estimates, 'C_on') and cnm.estimates.C_on is not None:
+            cnm.estimates.f = cnm.estimates.C_on[:nb_final, :T]
+            cnm.estimates.C = cnm.estimates.C_on[nb_final:cnm.M, :T]
+        if hasattr(cnm.estimates, 'noisyC') and cnm.estimates.noisyC is not None and cnm.estimates.C is not None:
+            cnm.estimates.YrA = cnm.estimates.noisyC[nb_final:cnm.M, :T] - cnm.estimates.C
+
+
     # --- POST-PROCESSING & METRICS --- 
     mean_lat = np.mean(frame_latencies) 
     max_lat = np.max(frame_latencies) 
@@ -456,14 +474,21 @@ def plot_onacid_footprints(
     A_gt=None,
     show_ground_truth=True,
     gt_marker_size=50,
+    gt_spikes=None,
+    init_batch=500,
+    gt_marker_color="#A42FE7",
+    late_gt_marker_color="#F135A3",
 ):
     """
     Plots ONLY the spatial footprints discovered by OnACID / OnACID-E
     on top of the background summary map, with optional ground-truth ROIs.
 
     A_gt : ndarray or sparse matrix, shape (d1*d2, n_gt), optional
-        Ground-truth spatial footprints. One red marker is plotted at the
-        centroid (maximum-weight pixel) of each non-empty footprint.
+        Ground-truth spatial footprints. A marker is plotted at the centroid
+        (maximum-weight pixel) of each non-empty footprint.
+    gt_spikes : mapping, optional
+        Ground-truth spike frames keyed by neuron index. Neurons with a first
+        spike at or after ``init_batch`` are plotted in ``late_gt_marker_color``.
     """
     fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
     ax.imshow(bg_image, cmap="gray", origin="lower")
@@ -487,6 +512,7 @@ def plot_onacid_footprints(
     if A_mat is not None and A_mat.ndim == 2 and A_mat.shape[1] > 0:
         d1, d2 = bg_image.shape
         num_found = A_mat.shape[1]
+        print(f"Plotting {num_found} discovered footprints on background image...")
         centroids_x, centroids_y = [], []
 
         for k in range(num_found):
@@ -528,32 +554,60 @@ def plot_onacid_footprints(
             )
 
         gt_x, gt_y = [], []
+        late_gt_x, late_gt_y = [], []
+        num_late_ground_truth = 0
         for k in range(A_gt_mat.shape[1]):
             spatial_2d = A_gt_mat[:, k].reshape((d1, d2), order="F")
             max_val = np.max(spatial_2d)
-            if max_val > 0:
-                cy, cx = np.unravel_index(np.argmax(spatial_2d), (d1, d2))
+            if max_val <= 0:
+                continue
+
+            cy, cx = np.unravel_index(np.argmax(spatial_2d), (d1, d2))
+            spikes = np.asarray(gt_spikes.get(k, [])).reshape(-1) if gt_spikes is not None else np.empty(0)
+            is_late = spikes.size > 0 and spikes[0] >= init_batch
+            if is_late:
+                late_gt_x.append(cx)
+                late_gt_y.append(cy)
+                num_late_ground_truth += 1
+            else:
                 gt_x.append(cx)
                 gt_y.append(cy)
-                num_ground_truth += 1
-
+            num_ground_truth += 1
+        print(f"Ground-truth ROIs: {num_ground_truth} (Late-onset: {num_late_ground_truth})")
         if gt_x:
+            print(len(gt_x), "ground-truth ROIs plotted in", gt_marker_color)
             ax.scatter(
                 gt_x,
                 gt_y,
-                color="#A42FE7",
+                color=gt_marker_color,
                 marker="o",
                 s=gt_marker_size,
                 alpha=0.9,
                 edgecolors="darkred",
                 linewidths=0.8,
-                label=f"Ground-truth ROIs ({num_ground_truth})",
+                label=f"Ground-truth ROIs ({len(gt_x)})",
+                zorder=5,
+            )
+        if late_gt_x:
+            print(len(late_gt_x), "late-onset ground-truth ROIs plotted in", late_gt_marker_color)
+            ax.scatter(
+                late_gt_x,
+                late_gt_y,
+                color=late_gt_marker_color,
+                marker="o",
+                s=gt_marker_size,
+                alpha=0.95,
+                edgecolors=late_gt_marker_color,
+                linewidths=0.8,
+                label=f"Late-onset ROIs (>= {init_batch}f) ({num_late_ground_truth})",
                 zorder=5,
             )
 
     full_title = f"{title} ({num_found} Found"
     if show_ground_truth and A_gt is not None:
         full_title += f", {num_ground_truth} Ground Truth"
+        if num_late_ground_truth > 0:
+            full_title += f", {num_late_ground_truth} Late-Onset"
     full_title += ")"
     if only_accepted:
         full_title += " [Accepted]"
